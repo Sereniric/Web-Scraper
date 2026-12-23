@@ -23,7 +23,6 @@ def get_next_page(html, current_url):
     return urljoin(current_url, href)
 
 def crawl_books(start_url):
-
     all_books = []
     visited_urls = set()
 
