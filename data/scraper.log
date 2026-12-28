@@ -1,0 +1,4 @@
+2026-12-28 21:50:24,287 INFO Starting scrape run 1: https://en.wikipedia.org/wiki/Advaita_Vedanta
+2026-12-28 21:50:31,142 INFO Scraped page 1: https://en.wikipedia.org/wiki/Advaita_Vedanta (1 valid, 1 new)
+2026-12-28 21:50:31,142 INFO Scraped page count: 1
+2026-12-28 21:50:31,142 INFO Scrape complete: 1 pages, 1 items, 0 errors

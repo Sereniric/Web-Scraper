@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
@@ -11,9 +11,14 @@ sys.path.insert(0, str(APP_DIR))
 
 from core.config import ScraperConfig
 from database.repo import SQLiteRepository
-from scraper.crawler import crawl_url, get_next_page, validate_url
+from scraper.crawler import (
+    crawl_url,
+    get_next_page,
+    resolve_category_url,
+    validate_url,
+)
 from scraper.extractor import canonicalize_item, extract_items
-from scraper.fetcher import FetchResult
+from scraper.fetcher import FetchResult, fetch_url
 
 
 class ScraperTestCase(unittest.TestCase):
@@ -48,11 +53,58 @@ class ScraperTestCase(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_url("ftp://example.com")
 
+    def test_fetch_url_sends_configured_user_agent(self):
+        response = Mock()
+        response.text = "<html></html>"
+        response.status_code = 200
+
+        with patch(
+            "scraper.fetcher.requests.get",
+            return_value=response,
+        ) as mock_get:
+            result = fetch_url(
+                "https://example.com/",
+                timeout=1,
+                user_agent="Test-Scraper/1.0",
+            )
+
+        mock_get.assert_called_once_with(
+            "https://example.com/",
+            timeout=1,
+            headers={"User-Agent": "Test-Scraper/1.0"},
+        )
+        self.assertEqual(result.status_code, 200)
+
     def test_get_next_page_resolves_relative_link(self):
         html = '<a rel="next" href="/page-2">Next</a>'
         self.assertEqual(
             get_next_page(html, "https://example.com/page-1"),
             "https://example.com/page-2",
+        )
+
+    def test_resolve_category_url_matches_category_name(self):
+        html = '<a href="/category/travel">Travel</a>'
+        self.assertEqual(
+            resolve_category_url(
+                html,
+                "https://example.com/",
+                "travel",
+            ),
+            "https://example.com/category/travel",
+        )
+
+    def test_resolve_category_url_prefers_category_root(self):
+        html = (
+            '<a href="/tag/inspirational/">Inspirational</a>'
+            '<a href="/tag/inspirational/page/1/">Inspirational</a>'
+        )
+        self.assertEqual(
+            resolve_category_url(
+                html,
+                "https://example.com/",
+                "inspirational",
+            ),
+            "https://example.com/tag/inspirational/",
         )
 
     def test_extract_items_returns_generic_page_data(self):
@@ -81,7 +133,7 @@ class ScraperTestCase(unittest.TestCase):
 
         with patch(
             "scraper.crawler.fetch_url",
-            side_effect=lambda url, timeout: html_pages[url],
+            side_effect=lambda url, timeout, user_agent: html_pages[url],
         ):
             result = crawl_url(
                 "https://example.com/",
@@ -100,6 +152,44 @@ class ScraperTestCase(unittest.TestCase):
             ).fetchone()[0],
             2,
         )
+
+    def test_crawl_url_resolves_category_and_follows_pages(self):
+        html_pages = {
+            "https://example.com/": FetchResult(
+                '<html><body><a href="/category/travel">Travel</a>'
+                "</body></html>",
+                200,
+            ),
+            "https://example.com/category/travel": FetchResult(
+                '<html><body><main>Travel first</main>'
+                '<a rel="next" href="/category/travel/page-2">'
+                "Next</a></body></html>",
+                200,
+            ),
+            "https://example.com/category/travel/page-2": FetchResult(
+                "<html><body><main>Travel second</main></body></html>",
+                200,
+            ),
+        }
+        run_id = self.repository.start_run("https://example.com/")
+
+        with patch(
+            "scraper.crawler.fetch_url",
+            side_effect=lambda url, timeout, user_agent: html_pages[url],
+        ) as mock_fetch:
+            result = crawl_url(
+                "https://example.com/",
+                self.repository,
+                run_id,
+                self.config,
+                self.logger,
+                category="Travel",
+            )
+
+        self.assertEqual(result.pages_scraped, 2)
+        self.assertEqual(result.items_scraped, 2)
+        self.assertEqual(result.errors_count, 0)
+        self.assertEqual(mock_fetch.call_count, 3)
 
     def test_crawl_url_respects_page_limit(self):
         html_pages = {
@@ -130,7 +220,7 @@ class ScraperTestCase(unittest.TestCase):
 
         with patch(
             "scraper.crawler.fetch_url",
-            side_effect=lambda url, timeout: html_pages[url],
+            side_effect=lambda url, timeout, user_agent: html_pages[url],
         ) as mock_fetch:
             result = crawl_url(
                 "https://example.com/",
@@ -191,7 +281,7 @@ class ScraperTestCase(unittest.TestCase):
 
         with patch(
             "scraper.crawler.fetch_url",
-            side_effect=lambda url, timeout: html_pages[url],
+            side_effect=lambda url, timeout, user_agent: html_pages[url],
         ), patch(
             "scraper.crawler.extract_items",
             side_effect=[

@@ -17,6 +17,10 @@ def parse_args(argv=None):
         nargs="?",
         help="HTTP(S) URL to scrape; prompts when omitted",
     )
+    parser.add_argument(
+        "--category",
+        help="Category name to find or category URL to scrape",
+    )
     return parser.parse_args(argv)
 
 
@@ -65,6 +69,7 @@ def main(argv=None):
             run_id,
             config,
             logger,
+            category=args.category,
         )
         repository.finish_run(
             run_id,

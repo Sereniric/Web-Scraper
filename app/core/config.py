@@ -11,6 +11,7 @@ class ScraperConfig:
     max_pages: int = 100
     delay_seconds: float = 1.0
     request_timeout: int = 10
+    user_agent: str = "Web-Scraper/1.0"
     same_domain: bool = True
 
     @classmethod
@@ -25,6 +26,10 @@ class ScraperConfig:
             max_pages=_read_int("SCRAPER_MAX_PAGES", 100),
             delay_seconds=_read_float("SCRAPER_DELAY_SECONDS", 1.0),
             request_timeout=_read_int("SCRAPER_REQUEST_TIMEOUT", 10),
+            user_agent=os.getenv(
+                "SCRAPER_USER_AGENT",
+                "Web-Scraper/1.0",
+            ),
             same_domain=_read_bool("SCRAPER_SAME_DOMAIN", True),
         )
         config.validate()
@@ -37,6 +42,8 @@ class ScraperConfig:
             raise ValueError("SCRAPER_DELAY_SECONDS cannot be negative")
         if self.request_timeout < 1:
             raise ValueError("SCRAPER_REQUEST_TIMEOUT must be at least 1")
+        if not self.user_agent.strip():
+            raise ValueError("SCRAPER_USER_AGENT cannot be empty")
 
 
 def _read_int(name, default):

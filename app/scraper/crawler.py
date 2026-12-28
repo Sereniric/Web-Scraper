@@ -70,6 +70,56 @@ def get_next_page(html, current_url):
     return validate_url(urljoin(current_url, href))
 
 
+def resolve_category_url(html, current_url, category):
+    try:
+        return validate_url(category)
+    except ValueError:
+        pass
+
+    target = normalize_category(category)
+    if not target:
+        raise ValueError("Category name cannot be empty")
+
+    soup = BeautifulSoup(html, "html.parser")
+    matches = set()
+
+    for link in soup.find_all("a", href=True):
+        labels = (
+            link.get_text(" ", strip=True),
+            link.get("title"),
+            link.get("aria-label"),
+        )
+        if target not in {
+            normalize_category(label) for label in labels
+        }:
+            continue
+
+        try:
+            resolved_url = validate_url(
+                urljoin(current_url, link["href"])
+            )
+        except ValueError:
+            continue
+        matches.add(resolved_url)
+
+    if not matches:
+        raise ValueError(f"Category not found: {category}")
+    return min(
+        matches,
+        key=lambda url: (
+            "/page/" in urlsplit(url).path,
+            len(urlsplit(url).path),
+            len(url),
+        ),
+    )
+
+
+def normalize_category(value):
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.strip().casefold().split())
+
+
 def is_in_scope(url, start_url):
     candidate = urlsplit(url)
     base = urlsplit(start_url)
@@ -79,12 +129,88 @@ def is_in_scope(url, start_url):
     )
 
 
-def crawl_url(start_url, repository, run_id, config, logger):
+def crawl_url(
+    start_url,
+    repository,
+    run_id,
+    config,
+    logger,
+    category=None,
+):
     current_url = validate_url(start_url)
     visited_urls = set()
     pages_scraped = 0
     items_scraped = 0
     errors_count = 0
+
+    if category:
+        try:
+            category_url = validate_url(category)
+        except ValueError:
+            logger.info(
+                "Resolving category %r from %s",
+                category,
+                current_url,
+            )
+            try:
+                discovery = fetch_url(
+                    current_url,
+                    timeout=config.request_timeout,
+                    user_agent=config.user_agent,
+                )
+                category_url = resolve_category_url(
+                    discovery.html,
+                    current_url,
+                    category,
+                )
+            except (RuntimeError, ValueError, TypeError) as exc:
+                errors_count += 1
+                repository.record_error(
+                    run_id,
+                    current_url,
+                    type(exc).__name__,
+                    str(exc),
+                )
+                logger.error(
+                    "Failed to resolve category %r from %s: %s",
+                    category,
+                    current_url,
+                    exc,
+                    exc_info=True,
+                )
+                return CrawlResult(
+                    pages_scraped=0,
+                    items_scraped=0,
+                    errors_count=errors_count,
+                    status="completed",
+                )
+
+        if config.same_domain and not is_in_scope(
+            category_url,
+            current_url,
+        ):
+            error = ValueError(
+                "Category URL is outside the start domain"
+            )
+            errors_count += 1
+            repository.record_error(
+                run_id,
+                current_url,
+                type(error).__name__,
+                str(error),
+            )
+            logger.error(
+                "Category URL is outside the start domain: %s",
+                category_url,
+            )
+            return CrawlResult(
+                pages_scraped=0,
+                items_scraped=0,
+                errors_count=errors_count,
+                status="completed",
+            )
+
+        current_url = category_url
 
     while current_url and pages_scraped < config.max_pages:
         if current_url in visited_urls:
@@ -97,6 +223,7 @@ def crawl_url(start_url, repository, run_id, config, logger):
             fetch_result = fetch_url(
                 current_url,
                 timeout=config.request_timeout,
+                user_agent=config.user_agent,
             )
         except (RuntimeError, ValueError, TypeError) as exc:
             errors_count += 1
