@@ -1,17 +1,64 @@
-
+import hashlib
 import time
-from urllib.parse import urlparse
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from bs4 import BeautifulSoup
 
 from scraper.fetcher import fetch_url
-from scraper.extractor import extract_books
+from scraper.extractor import canonicalize_item, extract_items
+
+
+@dataclass(frozen=True)
+class CrawlResult:
+    pages_scraped: int
+    items_scraped: int
+    errors_count: int
+    status: str
+
+
+def validate_url(url):
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("URL must be a non-empty string")
+
+    parsed = urlsplit(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("URL must use http or https")
+    if not parsed.hostname:
+        raise ValueError("URL must include a hostname")
+    if parsed.username or parsed.password:
+        raise ValueError("URL must not include credentials")
+
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError("URL has an invalid port") from exc
+
+    path = parsed.path or "/"
+    return urlunsplit(
+        (
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            path,
+            parsed.query,
+            "",
+        )
+    )
 
 
 def get_next_page(html, current_url):
-    from bs4 import BeautifulSoup
-    from urllib.parse import urljoin
     soup = BeautifulSoup(html, "html.parser")
 
-    next_link = soup.select_one("li.next a")
+    next_link = soup.select_one(
+        'a[rel~="next"], li.next a, a.next'
+    )
+
+    if next_link is None:
+        for link in soup.find_all("a", href=True):
+            link_text = link.get_text(" ", strip=True).lower()
+            if link_text in {"next", "next page"}:
+                next_link = link
+                break
 
     if next_link is None:
         return None
@@ -20,56 +67,171 @@ def get_next_page(html, current_url):
     if not href:
         return None
 
-    return urljoin(current_url, href)
+    return validate_url(urljoin(current_url, href))
 
-def crawl_books(start_url):
-    all_books = []
+
+def is_in_scope(url, start_url):
+    candidate = urlsplit(url)
+    base = urlsplit(start_url)
+    return (
+        candidate.hostname == base.hostname
+        and candidate.port == base.port
+    )
+
+
+def crawl_url(start_url, repository, run_id, config, logger):
+    current_url = validate_url(start_url)
     visited_urls = set()
+    pages_scraped = 0
+    items_scraped = 0
+    errors_count = 0
 
-    current_url = start_url
-    base_domain = urlparse(start_url).netloc
-
-    while current_url:
-
-        # Prevent duplicate visits
+    while current_url and pages_scraped < config.max_pages:
         if current_url in visited_urls:
-            print("Already visited:", current_url)
-            break
-
-        # Restrict crawling to the starting domain
-        if urlparse(current_url).netloc != base_domain:
-            print("External URL rejected:", current_url)
+            logger.warning("Already visited URL: %s", current_url)
             break
 
         visited_urls.add(current_url)
 
-        print("Crawling:", current_url)
-
         try:
-            # Fetch webpage
-            html = fetch_url(current_url)
-
-            # Extract books
-            books = extract_books(html)
-
-            all_books.extend(books)
-
-            print(f"Extracted {len(books)} books")
-
-            # Discover next page
-            next_url = get_next_page(html, current_url)
-
-        except Exception as e:
-            print(f"Failed to crawl {current_url}: {e}")
+            fetch_result = fetch_url(
+                current_url,
+                timeout=config.request_timeout,
+            )
+        except (RuntimeError, ValueError, TypeError) as exc:
+            errors_count += 1
+            repository.record_error(
+                run_id,
+                current_url,
+                type(exc).__name__,
+                str(exc),
+            )
+            logger.error(
+                "Failed to fetch page %s: %s",
+                current_url,
+                exc,
+                exc_info=True,
+            )
             break
 
-        # Stop if no next page exists
+        next_url = None
+        try:
+            next_url = get_next_page(
+                fetch_result.html,
+                current_url,
+            )
+        except (ValueError, TypeError) as exc:
+            errors_count += 1
+            repository.record_error(
+                run_id,
+                current_url,
+                type(exc).__name__,
+                str(exc),
+            )
+            logger.error(
+                "Failed to discover next page from %s: %s",
+                current_url,
+                exc,
+                exc_info=True,
+            )
+
+        extracted_items = []
+        try:
+            extracted_items = extract_items(fetch_result.html)
+        except (ValueError, TypeError) as exc:
+            errors_count += 1
+            repository.record_error(
+                run_id,
+                current_url,
+                type(exc).__name__,
+                str(exc),
+            )
+            logger.error(
+                "Failed to extract page %s: %s",
+                current_url,
+                exc,
+                exc_info=True,
+            )
+
+        canonical_items = []
+        for item in extracted_items:
+            try:
+                item_json, data_hash = canonicalize_item(item)
+                canonical_items.append((item_json, data_hash))
+            except (ValueError, TypeError) as exc:
+                errors_count += 1
+                repository.record_error(
+                    run_id,
+                    current_url,
+                    type(exc).__name__,
+                    str(exc),
+                )
+                logger.error(
+                    "Invalid extracted item from %s: %s",
+                    current_url,
+                    exc,
+                    exc_info=True,
+                )
+
+        content_hash = hashlib.sha256(
+            fetch_result.html.encode("utf-8")
+        ).hexdigest()
+        page_id = repository.record_page(
+            run_id,
+            current_url,
+            fetch_result.status_code,
+            content_hash,
+            len(canonical_items),
+        )
+        pages_scraped += 1
+
+        inserted_items = 0
+        for item_json, data_hash in canonical_items:
+            if repository.record_item(
+                run_id,
+                page_id,
+                current_url,
+                item_json,
+                data_hash,
+            ):
+                inserted_items += 1
+
+        items_scraped += inserted_items
+        logger.info(
+            "Scraped page %d: %s (%d valid, %d new)",
+            pages_scraped,
+            current_url,
+            len(canonical_items),
+            inserted_items,
+        )
+        logger.info("Scraped page count: %d", pages_scraped)
+
         if next_url is None:
             break
 
+        if config.same_domain and not is_in_scope(
+            next_url,
+            current_url,
+        ):
+            logger.warning(
+                "Skipping external next URL: %s",
+                next_url,
+            )
+            break
+
         current_url = next_url
+        if config.delay_seconds:
+            time.sleep(config.delay_seconds)
 
-        # Respectful delay
-        time.sleep(1)
+    if pages_scraped >= config.max_pages:
+        logger.info(
+            "Maximum page count reached: %d",
+            config.max_pages,
+        )
 
-    return all_books
+    return CrawlResult(
+        pages_scraped=pages_scraped,
+        items_scraped=items_scraped,
+        errors_count=errors_count,
+        status="completed",
+    )

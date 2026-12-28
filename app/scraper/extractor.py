@@ -1,28 +1,46 @@
+import hashlib
+import json
+
 from bs4 import BeautifulSoup
 
 
-def extract_books(html):
+def extract_items(html):
+    if not isinstance(html, str) or not html.strip():
+        raise ValueError("HTML content is empty")
+
     soup = BeautifulSoup(html, "html.parser")
 
-    books = soup.find_all("article", class_="product_pod")
+    title_tag = soup.find("title")
+    title = title_tag.get_text(strip=True) if title_tag else ""
 
-    book_data = []
+    content_root = soup.find("main") or soup.find("body") or soup
+    text = " ".join(content_root.stripped_strings)
 
-    for book in books:
-        title = book.h3.a["title"]
+    if not title and not text:
+        return []
 
-        price = book.find(
-            "p", class_="price_color"
-        ).get_text(strip=True)
+    return [{"title": title, "text": text}]
 
-        availability = book.find(
-            "p", class_="instock availability"
-        ).get_text(strip=True)
 
-        book_data.append({
-            "title": title,
-            "price": price,
-            "availability": availability
-        })
+def canonicalize_item(item):
+    if not isinstance(item, dict):
+        raise ValueError("Extracted item must be a dictionary")
 
-    return book_data
+    try:
+        item_json = json.dumps(
+            item,
+            ensure_ascii=False,
+            sort_keys=True,
+            allow_nan=False,
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Extracted item is not valid JSON") from exc
+
+    if not any(
+        isinstance(value, str) and value.strip()
+        for value in item.values()
+    ):
+        raise ValueError("Extracted item has no non-empty string value")
+
+    data_hash = hashlib.sha256(item_json.encode("utf-8")).hexdigest()
+    return item_json, data_hash
