@@ -2,8 +2,8 @@
 import time
 from urllib.parse import urlparse
 
-from fetcher import fetch_url
-from extractor import extract_books
+from scraper.fetcher import fetch_url
+from scraper.extractor import extract_books
 
 
 def get_next_page(html, current_url):

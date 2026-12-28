@@ -2,7 +2,7 @@ from scraper.fetcher import fetch_url
 from scraper.extractor import extract_books
 from scraper.crawler import crawl_books
 
-url = "https://books.toscrape.com/"
+url = input("Enter the URL to scrape: ")
 
 books = crawl_books(url)
 
